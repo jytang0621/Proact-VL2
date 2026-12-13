@@ -1,0 +1,39 @@
+tools:
+  - class_name: "rl.tools.proactvl_online_video_provider.ProactVLOnlineVideoProvider"
+    config:
+      type: "native"
+      # Indices and the per-frame pixel budget are exported by train_grpo.sh,
+      # which is the single source of their defaults (per-frame area in
+      # [128*28^2, 196*28^2], used as bounds by smart_resize, which rounds each
+      # side to a multiple of 2*patch_size; the frame cache always holds 2
+      # frames per second).
+      # The indices must come from the same data split as the training jsonl;
+      # train_grpo.sh validates the partner artifacts and the frame cache
+      # before rollout workers start.
+      episode_index_path: ${oc.env:PROACTVL_EPISODE_INDEX}
+      partner_text_index_path: ${oc.env:PROACTVL_PARTNER_TEXT_INDEX}
+      # One decision per second; RL episodes span 20-50 s, so at most 50 decisions.
+      sec_per_frame: 1
+      max_seconds: 50
+      min_pixels: ${oc.env:PROACTVL_VIDEO_MIN_PIXELS}
+      max_pixels: ${oc.env:PROACTVL_VIDEO_MAX_PIXELS}
+    # Rendered into the system prompt by the chat template (tools=...). The
+    # always-call parser emits this call with empty arguments; the provider
+    # receives question_id through tools_kwargs and reads the turn index from
+    # agent_data. The schema follows MMDuet2's online_video_provider tool.
+    tool_schema:
+      type: "function"
+      function:
+        name: "online_video_provider"
+        description: "Fetch the next user turn in video-text online conversation"
+        parameters:
+          type: "object"
+          properties:
+            question_id:
+              type: "string"
+            turn_id:
+              # Not a JSON-schema type name ("integer"), but kept as is: the
+              # schema text is part of the rollout system prompt, and the
+              # arguments are never validated.
+              type: "int"
+          required: ["question_id", "turn_id"]

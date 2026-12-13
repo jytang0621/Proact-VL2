@@ -1,0 +1,1042 @@
+diff --git a/verl/experimental/agent_loop/tool_agent_loop.py b/verl/experimental/agent_loop/tool_agent_loop.py
+index 24236cf..3c8a6f6 100644
+--- a/verl/experimental/agent_loop/tool_agent_loop.py
++++ b/verl/experimental/agent_loop/tool_agent_loop.py
+@@ -1,4 +1,5 @@
+ # Copyright 2025 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -297,6 +298,9 @@ class ToolAgentLoop(AgentLoopBase):
+         """Handle the processing tools state: execute tool calls and prepare tool responses."""
+         add_messages: list[dict[str, Any]] = []
+         new_images_this_turn: list[Any] = []  # Local variable instead of agent_data attribute
++        new_videos_this_turn: list[Any] = []  # (frames, metadata) tuples loaded for this turn
++        has_video = False
++        end_of_stream = False
+ 
+         tasks = []
+         tool_call_names = []
+@@ -309,7 +313,11 @@ class ToolAgentLoop(AgentLoopBase):
+ 
+         # Process tool responses and update multi_modal_data
+         # Removed: agent_data.new_images_this_turn = []
+-        for tool_response, tool_reward, _ in responses:
++        for tool_response, tool_reward, metric in responses:
++            # metric=-1 marks the end of the stream: skip this response and terminate after this turn.
++            if metric == -1:
++                end_of_stream = True
++                continue
+             # Create message from tool response
+             if tool_response.image or tool_response.video:
+                 # Multi-modal content with structured format
+@@ -323,7 +331,12 @@ class ToolAgentLoop(AgentLoopBase):
+                 if tool_response.image:
+                     content.append({"type": "image"})
+                 if tool_response.video:
+-                    content.append({"type": "video"})
++                    # Keep content dicts (e.g. frame-cache video markers) verbatim for process_vision_info.
++                    for v in tool_response.video:
++                        if isinstance(v, dict):
++                            content.append(v)
++                        else:
++                            content.append({"type": "video"})
+                 if tool_response.text:
+                     content.append({"type": "text", "text": tool_response.text})
+                 message = {"role": "tool", "content": content}
+@@ -346,13 +359,9 @@ class ToolAgentLoop(AgentLoopBase):
+                     if tool_response.image is not None:
+                         new_images_this_turn.append(tool_response.image)  # Using local variable
+ 
+-            # Handle video data
+-            if tool_response.video:
+-                # Currently not supported, raise informative error
+-                logger.warning("Multimedia type 'video' is not currently supported. Only 'image' is supported.")
+-                raise NotImplementedError(
+-                    "Multimedia type 'video' is not currently supported. Only 'image' is supported."
+-                )
++            # Video items were added to the message content above; they are loaded below.
++            if tool_response.video and any(v is not None for v in tool_response.video):
++                has_video = True
+ 
+             if tool_reward is not None:
+                 agent_data.tool_rewards.append(tool_reward)
+@@ -370,12 +379,22 @@ class ToolAgentLoop(AgentLoopBase):
+             # to stay compatible with downstream image processing logic!
+             images = new_images_this_turn if new_images_this_turn else None
+             videos = None
+-            response_ids = await self.apply_chat_template(
+-                add_messages,
+-                images=images,
+-                videos=videos,
+-                remove_system_prompt=True,
+-            )
++            if has_video:
++                # Load this turn's videos as (frames, metadata) tuples.
++                vision_data = await self.process_vision_info(add_messages)
++                videos = vision_data.get("videos")
++                new_videos_this_turn = list(videos or [])
++                if images is None and vision_data.get("images"):
++                    images = vision_data["images"]
++            if add_messages:
++                response_ids = await self.apply_chat_template(
++                    add_messages,
++                    images=images,
++                    videos=videos,
++                    remove_system_prompt=True,
++                )
++            else:  # every tool call returned end-of-stream
++                response_ids = []
+ 
+         if len(agent_data.response_mask) + len(response_ids) >= self.response_length:
+             return AgentState.TERMINATED
+@@ -389,11 +408,18 @@ class ToolAgentLoop(AgentLoopBase):
+             for img in new_images_this_turn:
+                 agent_data.image_data.append(img)
+ 
++        if new_videos_this_turn:
++            if agent_data.video_data is None:
++                agent_data.video_data = []
++            agent_data.video_data.extend(new_videos_this_turn)
++
+         agent_data.prompt_ids += response_ids
+         agent_data.response_mask += [0] * len(response_ids)
+         if agent_data.response_logprobs:
+             agent_data.response_logprobs += [0.0] * len(response_ids)
+         agent_data.user_turns += 1
++        if end_of_stream:
++            return AgentState.TERMINATED
+         return AgentState.GENERATING
+ 
+     async def _handle_interacting_state(self, agent_data: AgentData) -> AgentState:
+@@ -446,8 +472,9 @@ class ToolAgentLoop(AgentLoopBase):
+             tool = active_tools[tool_name]
+             kwargs = tools_kwargs.get(tool_name, {})
+             instance_id, _ = await tool.create(create_kwargs=kwargs.get("create_kwargs", {}))
++            execute_kwargs = kwargs.get("execute_kwargs", {}) or {}
+             tool_execution_response, tool_reward, res = await tool.execute(
+-                instance_id, tool_args, agent_data=agent_data
++                instance_id, tool_args, agent_data=agent_data, **execute_kwargs
+             )
+         except Exception as e:
+             logger.warning(f"Error when executing tool: {e}")
+diff --git a/verl/experimental/reward_loop/reward_loop.py b/verl/experimental/reward_loop/reward_loop.py
+index dd76ab6..55f6b3c 100644
+--- a/verl/experimental/reward_loop/reward_loop.py
++++ b/verl/experimental/reward_loop/reward_loop.py
+@@ -1,4 +1,5 @@
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -139,6 +140,9 @@ class RewardLoopWorker:
+         )
+ 
+     async def compute_score_batch(self, data: DataProto) -> list[dict]:
++        # Proact-VL2: a reward manager with run_batch (proactvl_cross_rollout) scores the whole batch at once.
++        if hasattr(self.reward_manager, "run_batch"):
++            return await self.reward_manager.run_batch(data)
+         tasks = []
+         for i in range(len(data)):
+             tasks.append(asyncio.create_task(self.compute_score(data[i : i + 1])))
+@@ -340,18 +344,60 @@ class RewardLoopManager:
+                 ).remote(self.config, self.reward_router_address)
+             )
+ 
++    def _uid_preserving_outputs(self, data: DataProto) -> list[dict]:
++        """Proact-VL2: score on the workers with all rollouts of one ``uid`` sent to the same worker.
++
++        Returns the outputs in the original batch order.
++        """
++        uid_values = data.non_tensor_batch.get("uid", None)
++        if uid_values is None:
++            groups = [[i] for i in range(len(data))]
++        else:
++            uid_to_indices: dict[str, list[int]] = {}
++            for i, uid in enumerate(uid_values):
++                if hasattr(uid, "item"):
++                    try:
++                        uid = uid.item()
++                    except ValueError:
++                        pass
++                uid_to_indices.setdefault(str(uid), []).append(i)
++            groups = list(uid_to_indices.values())
++
++        worker_bins: list[list[int]] = [[] for _ in self.reward_loop_workers]
++        for group_idx, idxs in enumerate(groups):
++            worker_bins[group_idx % len(self.reward_loop_workers)].extend(idxs)
++
++        refs = []
++        ref_indices = []
++        for worker, idxs in zip(self.reward_loop_workers, worker_bins, strict=True):
++            if not idxs:
++                continue
++            refs.append(worker.compute_score_batch.remote(data.select_idxs(idxs)))
++            ref_indices.append(idxs)
++
++        outputs_flat: list[dict | None] = [None] * len(data)
++        for idxs, outputs in zip(ref_indices, ray.get(refs), strict=True):
++            assert len(idxs) == len(outputs), "reward worker output length mismatch"
++            for idx, output in zip(idxs, outputs, strict=True):
++                outputs_flat[idx] = output
++        assert all(output is not None for output in outputs_flat), "missing reward outputs"
++        return outputs_flat
++
+     def compute_rm_score(self, data: DataProto) -> DataProto:
+         if self.reward_model_manager is not None:
+             self.reward_model_manager.wake_up()
+ 
+-        chunks = data.chunk(len(self.reward_loop_workers))
+-        outputs = ray.get(
+-            [
+-                worker.compute_score_batch.remote(chunk)
+-                for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
+-            ]
+-        )
+-        outputs_flat = [item for sublist in outputs for item in sublist]
++        if self.config.reward.reward_manager.name == "proactvl_cross_rollout":
++            outputs_flat = self._uid_preserving_outputs(data)
++        else:
++            chunks = data.chunk(len(self.reward_loop_workers))
++            outputs = ray.get(
++                [
++                    worker.compute_score_batch.remote(chunk)
++                    for worker, chunk in zip(self.reward_loop_workers, chunks, strict=True)
++                ]
++            )
++            outputs_flat = [item for sublist in outputs for item in sublist]
+ 
+         # compute rm score
+         scores = [item["reward_score"] for item in outputs_flat]
+diff --git a/verl/trainer/ppo/core_algos.py b/verl/trainer/ppo/core_algos.py
+index e777c09..f38ccd1 100644
+--- a/verl/trainer/ppo/core_algos.py
++++ b/verl/trainer/ppo/core_algos.py
+@@ -1,4 +1,5 @@
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ # Copyright 2022 The HuggingFace Team. All rights reserved.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+@@ -272,6 +273,7 @@ def compute_grpo_outcome_advantage(
+     epsilon: float = 1e-6,
+     norm_adv_by_std_in_grpo: bool = True,
+     config: Optional[AlgoConfig] = None,
++    valid_mask: Optional[np.ndarray] = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """
+     Compute advantage for GRPO, operating only on Outcome reward
+@@ -290,6 +292,12 @@ def compute_grpo_outcome_advantage(
+             whether to scale the GRPO advantage
+         config: `(Optional[AlgoConfig])`
+             algorithm configuration object
++        valid_mask: `(Optional[np.ndarray])`
++            Proact-VL2: per-response bool, False where the reward could not be
++            computed. As in TRL's GRPOTrainer, invalid responses are left out of
++            their group's mean / std and get advantage 0; a group of several
++            responses with fewer than two valid ones gets advantage 0 throughout.
++            None (default) keeps the original behavior.
+ 
+     Note:
+         If norm_adv_by_std_in_grpo is True, the advantage is scaled by the std, as in the original GRPO.
+@@ -302,6 +310,10 @@ def compute_grpo_outcome_advantage(
+             shape is (bs, response_length)
+     """
+     scores = token_level_rewards.sum(dim=-1)
++    if valid_mask is not None:
++        return _compute_grpo_outcome_advantage_masked(
++            scores, response_mask, index, np.asarray(valid_mask, dtype=bool), epsilon, norm_adv_by_std_in_grpo
++        )
+ 
+     id2score = defaultdict(list)
+     id2mean = {}
+@@ -331,6 +343,40 @@ def compute_grpo_outcome_advantage(
+     return scores, scores
+ 
+ 
++def _compute_grpo_outcome_advantage_masked(
++    scores: torch.Tensor,
++    response_mask: torch.Tensor,
++    index: np.ndarray,
++    valid_mask: np.ndarray,
++    epsilon: float,
++    norm_adv_by_std_in_grpo: bool,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Proact-VL2: GRPO advantages over the valid responses of each group only
++    (see ``valid_mask`` in :func:`compute_grpo_outcome_advantage`)."""
++    if valid_mask.shape[0] != scores.shape[0]:
++        raise ValueError(f"valid_mask has {valid_mask.shape[0]} entries for {scores.shape[0]} responses")
++    advantages = torch.zeros_like(scores)
++    id2rows = defaultdict(list)
++    with torch.no_grad():
++        for i in range(scores.shape[0]):
++            id2rows[index[i]].append(i)
++        for rows in id2rows.values():
++            valid_rows = [i for i in rows if valid_mask[i]]
++            if len(rows) == 1:
++                if valid_rows:  # a single response: mean 0, std 1, as in the unmasked path
++                    advantages[rows[0]] = scores[rows[0]] / (1.0 + epsilon) if norm_adv_by_std_in_grpo else scores[rows[0]]
++                continue
++            if len(valid_rows) < 2:
++                continue
++            group = scores[valid_rows]
++            centered = group - torch.mean(group)
++            if norm_adv_by_std_in_grpo:
++                centered = centered / (torch.std(group) + epsilon)
++            advantages[valid_rows] = centered
++        advantages = advantages.unsqueeze(-1) * response_mask
++    return advantages, advantages
++
++
+ @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
+ def compute_grpo_vectorized_outcome_advantage(
+     token_level_rewards: torch.Tensor,
+diff --git a/verl/trainer/ppo/metric_utils.py b/verl/trainer/ppo/metric_utils.py
+index 946f761..6aa8b33 100644
+--- a/verl/trainer/ppo/metric_utils.py
++++ b/verl/trainer/ppo/metric_utils.py
+@@ -1,4 +1,5 @@
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -100,8 +101,9 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
+ 
+     Returns:
+         A dictionary of metrics including:
+-            - critic/score/mean, max, min: Statistics about sequence scores
+-            - critic/rewards/mean, max, min: Statistics about sequence rewards
++            - critic/score/mean, max, min, std: Statistics about sequence scores
++            - critic/rewards/mean, max, min, std: Statistics about sequence rewards
++            - critic/rewards/group_*: Within-UID reward spread and group-size statistics (if uid is present)
+             - critic/advantages/mean, max, min: Statistics about advantages
+             - critic/returns/mean, max, min: Statistics about returns
+             - critic/values/mean, max, min: Statistics about critic values (if use_critic=True)
+@@ -128,24 +130,74 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
+     aborted_mask = (response_length == 0).bool()
+     non_aborted_mask = ~aborted_mask
+ 
+-    non_aborted_sequence_score = sequence_score[non_aborted_mask]
+-    non_aborted_sequence_reward = sequence_reward[non_aborted_mask]
++    # Proact-VL2: rollouts the reward judge could not score (reward_valid == 0)
++    # carry a placeholder reward; keep them out of the score / reward statistics.
++    scored_mask = non_aborted_mask
++    if "reward_valid" in batch.non_tensor_batch:
++        reward_valid = np.asarray(batch.non_tensor_batch["reward_valid"], dtype=np.float32) > 0
++        scored_mask = non_aborted_mask & torch.as_tensor(reward_valid, device=non_aborted_mask.device)
++
++    non_aborted_sequence_score = sequence_score[scored_mask]
++    non_aborted_sequence_reward = sequence_reward[scored_mask]
+ 
+     if non_aborted_sequence_score.numel() > 0:
+         score_mean = torch.mean(non_aborted_sequence_score).detach().item()
+         score_max = torch.max(non_aborted_sequence_score).detach().item()
+         score_min = torch.min(non_aborted_sequence_score).detach().item()
++        score_std = torch.std(non_aborted_sequence_score, correction=0).detach().item()
+     else:
+         logger.warning("All samples are aborted, returning default score metrics")
+-        score_mean = score_max = score_min = float("nan")
++        score_mean = score_max = score_min = score_std = float("nan")
+ 
+     if non_aborted_sequence_reward.numel() > 0:
+         reward_mean = torch.mean(non_aborted_sequence_reward).detach().item()
+         reward_max = torch.max(non_aborted_sequence_reward).detach().item()
+         reward_min = torch.min(non_aborted_sequence_reward).detach().item()
++        reward_std = torch.std(non_aborted_sequence_reward, correction=0).detach().item()
+     else:
+         logger.warning("All samples are aborted, returning default reward metrics")
+-        reward_mean = reward_max = reward_min = float("nan")
++        reward_mean = reward_max = reward_min = reward_std = float("nan")
++
++    reward_group_metrics = {}
++    if "uid" in batch.non_tensor_batch:
++        uid_to_rewards = defaultdict(list)
++        for uid, reward, is_non_aborted in zip(
++            batch.non_tensor_batch["uid"], sequence_reward, scored_mask, strict=True
++        ):
++            if is_non_aborted.item():
++                uid_to_rewards[uid].append(reward)
++
++        group_stds = []
++        group_sizes = []
++        for rewards in uid_to_rewards.values():
++            group_size = len(rewards)
++            group_sizes.append(group_size)
++            if group_size == 1:
++                group_stds.append(rewards[0].new_zeros(()))
++            else:
++                group_stds.append(torch.std(torch.stack(rewards), correction=1))
++
++        if group_stds:
++            group_stds_tensor = torch.stack(group_stds)
++            reward_group_metrics = {
++                "critic/rewards/group_std_mean": torch.mean(group_stds_tensor).detach().item(),
++                "critic/rewards/group_std_min": torch.min(group_stds_tensor).detach().item(),
++                "critic/rewards/group_std_max": torch.max(group_stds_tensor).detach().item(),
++                "critic/rewards/zero_group_std_fraction": torch.mean(torch.eq(group_stds_tensor, 0).float())
++                .detach()
++                .item(),
++                "critic/rewards/group_count": len(group_stds),
++                "critic/rewards/group_size_mean": float(np.mean(group_sizes)),
++            }
++        else:
++            reward_group_metrics = {
++                "critic/rewards/group_std_mean": float("nan"),
++                "critic/rewards/group_std_min": float("nan"),
++                "critic/rewards/group_std_max": float("nan"),
++                "critic/rewards/zero_group_std_fraction": float("nan"),
++                "critic/rewards/group_count": 0,
++                "critic/rewards/group_size_mean": float("nan"),
++            }
+ 
+     valid_adv = torch.masked_select(advantages, response_mask)
+     valid_returns = torch.masked_select(returns, response_mask)
+@@ -216,10 +268,13 @@ def compute_data_metrics(batch: DataProto, use_critic: bool = True) -> dict[str,
+         "critic/score/mean": score_mean,
+         "critic/score/max": score_max,
+         "critic/score/min": score_min,
++        "critic/score/std": score_std,
+         # reward
+         "critic/rewards/mean": reward_mean,
+         "critic/rewards/max": reward_max,
+         "critic/rewards/min": reward_min,
++        "critic/rewards/std": reward_std,
++        **reward_group_metrics,
+         # adv
+         "critic/advantages/mean": adv_mean,
+         "critic/advantages/max": adv_max,
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index 16092e5..6fa2c56 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -1,6 +1,7 @@
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
+ # Copyright 2023-2024 SGLang Team
+ # Copyright 2025 ModelBest Inc. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -133,6 +134,45 @@ def compute_response_mask(data: DataProto):
+     return attention_mask[:, -response_length:]
+ 
+ 
++def compute_reward_component_metrics(batch: DataProto, reward_extra_infos_dict: dict) -> dict:
++    """Proact-VL2: log ``reward_component/<key>/mean`` for each numeric reward field.
++
++    ``compute_data_metrics`` only reports the final reward. The reward function
++    also returns per-rollout fields such as the MM-TrajQ score (``mm_trajq_score``),
++    ``length_penalty`` and F1 diagnostics in ``reward_extra_infos_dict``; this
++    averages each numeric one so it reaches the experiment tracker.
++    """
++    out: dict = {}
++    if not reward_extra_infos_dict:
++        return out
++    ntb = batch.non_tensor_batch
++
++    for key in reward_extra_infos_dict:
++        vals = ntb.get(key)
++        if vals is None:
++            continue
++        try:
++            arr = np.asarray(vals, dtype=np.float32)
++        except (ValueError, TypeError):
++            continue  # non-numeric field, e.g. the judge's reason text
++        if arr.ndim != 1 or arr.size == 0:
++            continue
++        finite = np.isfinite(arr)
++        if not finite.any():
++            continue
++        out[f"reward_component/{key}/mean"] = float(np.mean(arr[finite]))
++    return out
++
++
++def reward_valid_mask(data: DataProto) -> Optional[np.ndarray]:
++    """Proact-VL2: per-rollout bool from the ``reward_valid`` reward field
++    (0 where the reward judge could not score the rollout), or None if absent."""
++    vals = data.non_tensor_batch.get("reward_valid")
++    if vals is None:
++        return None
++    return np.asarray(vals, dtype=np.float32) > 0
++
++
+ def compute_advantage(
+     data: DataProto,
+     adv_estimator: AdvantageEstimator,
+@@ -191,6 +231,9 @@ def compute_advantage(
+             response_mask=grpo_calculation_mask,
+             index=data.non_tensor_batch["uid"],
+             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
++            # Proact-VL2: rollouts the reward judge could not score are left out
++            # of their group's statistics and get advantage 0.
++            valid_mask=reward_valid_mask(data),
+         )
+         data.batch["advantages"] = advantages
+         data.batch["returns"] = returns
+@@ -420,9 +463,19 @@ class RayPPOTrainer:
+                 base_data[k] = v
+ 
+         lines = []
++
++        def _json_default(o):
++            if isinstance(o, np.integer):
++                return int(o)
++            if isinstance(o, np.floating):
++                return float(o)
++            if isinstance(o, np.ndarray):
++                return o.tolist()
++            raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
++
+         for i in range(n):
+             entry = {k: v[i] for k, v in base_data.items()}
+-            lines.append(json.dumps(entry, ensure_ascii=False))
++            lines.append(json.dumps(entry, ensure_ascii=False, default=_json_default))
+ 
+         with open(filename, "w") as f:
+             f.write("\n".join(lines) + "\n")
+@@ -441,7 +494,30 @@ class RayPPOTrainer:
+         """
+         with marked_timer("dump_rollout_generations", timing_raw, color="green"):
+             inputs = self.tokenizer.batch_decode(batch.batch["prompts"], skip_special_tokens=True)
+-            outputs = self.tokenizer.batch_decode(batch.batch["responses"], skip_special_tokens=True)
++            # Proact-VL2: multi-turn rollouts interleave assistant tokens
++            # (response_mask=1) with injected tool messages carrying the next
++            # video second (response_mask=0). Decode only the assistant runs and
++            # join them with the reward's turn delimiter.
++            responses = batch.batch["responses"]
++            response_mask = batch.batch.get("response_mask")
++            if response_mask is not None:
++                outputs = []
++                for i in range(responses.shape[0]):
++                    mask_row = response_mask[i].bool().cpu().tolist()
++                    ids_row = responses[i].cpu().tolist()
++                    turns: list[str] = []
++                    cur: list[int] = []
++                    for tok, keep in zip(ids_row, mask_row):
++                        if keep:
++                            cur.append(tok)
++                        elif cur:
++                            turns.append(self.tokenizer.decode(cur, skip_special_tokens=True))
++                            cur = []
++                    if cur:
++                        turns.append(self.tokenizer.decode(cur, skip_special_tokens=True))
++                    outputs.append("\n---turn---\n".join(turns))
++            else:
++                outputs = self.tokenizer.batch_decode(responses, skip_special_tokens=True)
+             scores = batch.batch["token_level_scores"].sum(-1).cpu().tolist()
+             sample_gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
+ 
+@@ -452,6 +528,21 @@ class RayPPOTrainer:
+                     batch.non_tensor_batch["request_id"].tolist(),
+                 )
+ 
++            # Proact-VL2: add per-sample advantage/return statistics over response tokens to the dump.
++            token_mask = response_mask if response_mask is not None else responses != self.tokenizer.pad_token_id
++            if "advantages" in batch.batch:
++                adv = batch.batch["advantages"]  # [B, T]
++                mask = token_mask.to(adv.dtype)
++                denom = mask.sum(-1).clamp(min=1)
++                reward_extra_infos_to_dump["adv_mean"] = (adv * mask).sum(-1).div(denom).cpu().tolist()
++                masked_adv = adv * mask + (1 - mask) * adv.min()
++                reward_extra_infos_to_dump["adv_max"] = masked_adv.max(-1).values.cpu().tolist()
++            if "returns" in batch.batch:
++                ret = batch.batch["returns"]
++                mask = token_mask.to(ret.dtype)
++                denom = mask.sum(-1).clamp(min=1)
++                reward_extra_infos_to_dump["return_mean"] = (ret * mask).sum(-1).div(denom).cpu().tolist()
++
+             self._dump_generations(
+                 inputs=inputs,
+                 outputs=outputs,
+@@ -854,6 +945,11 @@ class RayPPOTrainer:
+         # two conditions satisfied: (1) no reward model, or (2) reward model with extra resource pool
+         enable_agent_reward_loop = not self.use_rm or self.config.reward.reward_model.enable_resource_pool
+ 
++        # Proact-VL2: proactvl_cross_rollout judges all rollouts of a prompt together, so its
++        # reward cannot be streamed one sample at a time by the agent loop.
++        if self.config.reward.reward_manager.name == "proactvl_cross_rollout":
++            enable_agent_reward_loop = False
++
+         # if enable_agent_reward_loop, we directly pass reward_loop_workers to agent loop manager
+         # to stream reward computation with actor rollout
+         # To stream teacher computation with actor rollout, we instead pass the full manager so that the
+@@ -1429,7 +1525,13 @@ class RayPPOTrainer:
+                     batch.meta_info["images_seqlens"] = images_seqlens_all
+                     with marked_timer("reward", timing_raw, color="yellow"):
+                         # compute reward model score
+-                        if self.use_rm and "rm_scores" not in batch.batch.keys():
++                        # Proact-VL2: proactvl_cross_rollout is not streamed by the
++                        # agent loop (see above), so it is always computed here.
++                        needs_post_hoc_reward = (
++                            self.use_rm
++                            or self.config.reward.reward_manager.name == "proactvl_cross_rollout"
++                        )
++                        if needs_post_hoc_reward and "rm_scores" not in batch.batch.keys():
+                             batch_reward = self._compute_reward_colocate(batch)
+                             batch = batch.union(batch_reward)
+ 
+@@ -1630,6 +1732,8 @@ class RayPPOTrainer:
+                 )
+                 # collect metrics
+                 metrics.update(compute_data_metrics(batch=batch, use_critic=self.use_critic))
++                # Proact-VL2: per-component reward means from reward_extra_info.
++                metrics.update(compute_reward_component_metrics(batch, reward_extra_infos_dict))
+                 # GDPO per-component reward metrics
+                 gdpo_reward_keys = self.config.algorithm.get("gdpo_reward_keys", None)
+                 if gdpo_reward_keys and self.config.algorithm.adv_estimator in ("gdpo", AdvantageEstimator.GDPO):
+diff --git a/verl/trainer/ppo/rollout_corr_helper.py b/verl/trainer/ppo/rollout_corr_helper.py
+index 0f4d558..efef8ef 100644
+--- a/verl/trainer/ppo/rollout_corr_helper.py
++++ b/verl/trainer/ppo/rollout_corr_helper.py
+@@ -1,4 +1,5 @@
+ # Copyright 2025 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -894,6 +895,51 @@ def compute_rollout_correction_and_rejection_mask(
+     return rollout_is_weights_proto, modified_response_mask, metrics_scalar
+ 
+ 
++def _population_std(values: torch.Tensor) -> torch.Tensor:
++    """Return population std, including a finite zero for singleton inputs."""
++    if values.numel() <= 1:
++        return values.new_zeros(())
++    return values.std(correction=0)
++
++
++def _add_distribution_metrics(
++    metrics: dict[str, float],
++    prefix: str,
++    values: torch.Tensor,
++    quantiles: tuple[tuple[str, float], ...] = (
++        ("p01", 0.01),
++        ("p05", 0.05),
++        ("p50", 0.5),
++        ("p95", 0.95),
++        ("p99", 0.99),
++    ),
++) -> None:
++    """Add scalar distribution summaries for a non-empty 1-D tensor."""
++    values = values.flatten()
++    if values.numel() == 0:
++        raise ValueError(f"Cannot summarize empty values for {prefix}.")
++
++    metrics[f"{prefix}_mean"] = values.mean().item()
++    metrics[f"{prefix}_std"] = _population_std(values).item()
++    metrics[f"{prefix}_min"] = values.min().item()
++    metrics[f"{prefix}_max"] = values.max().item()
++    quantile_values = torch.quantile(values, values.new_tensor([q for _, q in quantiles]))
++    for (name, _), value in zip(quantiles, quantile_values, strict=True):
++        metrics[f"{prefix}_{name}"] = value.item()
++
++
++def _effective_sample_size_from_log_weights(log_weights: torch.Tensor) -> tuple[float, float]:
++    """Compute raw and normalized ESS without exponentiating unbounded weights."""
++    log_weights = log_weights.flatten().double()
++    if log_weights.numel() == 0:
++        raise ValueError("Cannot compute ESS for empty log weights.")
++
++    log_ess = 2 * torch.logsumexp(log_weights, dim=0) - torch.logsumexp(2 * log_weights, dim=0)
++    count = float(log_weights.numel())
++    ess = min(float(torch.exp(log_ess).item()), count)
++    return ess, ess / count
++
++
+ def compute_offpolicy_metrics(
+     old_log_prob: torch.Tensor,
+     rollout_log_prob: Optional[torch.Tensor],
+@@ -912,14 +958,13 @@ def compute_offpolicy_metrics(
+     - General distribution shifts
+ 
+     Key metrics:
++    - logprob_delta_*: Distribution of log(π_training / π_rollout)
++    - importance_ratio_token_*: Raw token ratio distribution and ESS
++    - logprob_delta_sequence_*: Full-trajectory and length-normalized mismatch
+     - kl: Direct KL divergence estimator KL(π_rollout || π_training)
+     - k3_kl: K3 KL estimator for stability (more stable for small KL)
+-    - training_ppl: Perplexity of training policy
+-    - rollout_ppl: Perplexity of rollout policy
+-    - log_ppl_diff: Difference in log perplexities
+-    - ppl_ratio: Ratio of training PPL to rollout PPL
+-    - chi2_token: Token-level χ² divergence E[ρ²] - 1
+-    - chi2_seq: Sequence-level χ² divergence E[(∏ρ_t)²] - 1
++    - training_ppl / rollout_ppl: Perplexity summaries for both policies
++    - chi2_token / chi2_seq: Token- and sequence-level χ² diagnostics
+ 
+     Args:
+         old_log_prob: Log probabilities from training policy, shape (batch_size, seq_length)
+@@ -929,76 +974,111 @@ def compute_offpolicy_metrics(
+     Returns:
+         Dictionary of off-policy metrics (without prefix)
+     """
+-    # Validate that we have at least one valid token
+-    assert response_mask.any(), "Expected at least one valid token in response_mask"
+-
+-    metrics = {}
+-
+-    # 1. Training policy perplexity (always available)
+-    # Formula: exp(-1/|T| * Σ log π_training(y_t|y_<t))
+-    # where |T| is the number of tokens generated by the model
+-    mean_log_prob_training = verl_F.masked_mean(old_log_prob, response_mask, axis=-1)  # (batch_size,)
+-    training_ppl = torch.exp(-mean_log_prob_training).mean()  # Batch mean of per-sequence PPL
+-    metrics["training_ppl"] = training_ppl.detach().item()
+-
+-    # Also log log-ppl for easier analysis (avoids exponential scale)
+-    metrics["training_log_ppl"] = (-mean_log_prob_training).mean().detach().item()
+-
+-    # 2. Compute rollout off-policy metrics (only if rollout_log_probs available)
+-    if rollout_log_prob is not None:
+-        # 2a. kl: Direct estimator for KL(π_rollout || π_training)
+-        # This is the standard KL divergence: E[log(π_rollout) - log(π_training)]
+-        # Positive value means rollout policy is more confident than training policy
+-        metrics["kl"] = verl_F.masked_mean(rollout_log_prob - old_log_prob, response_mask).detach().item()
+-
+-        # 2b. k3_kl: K3 estimator for KL(π_rollout || π_training)
+-        # More stable for small KL values using: E[exp(log_ratio) - log_ratio - 1]
+-        # Formula: KL ≈ E[r - log(r) - 1] where r = π_training/π_rollout
+-        log_ratio = old_log_prob - rollout_log_prob
+-        k3_kl_matrix = torch.exp(log_ratio) - log_ratio - 1
+-        metrics["k3_kl"] = verl_F.masked_mean(k3_kl_matrix, response_mask).detach().item()
+-
+-        # 2c. Rollout policy perplexity
+-        mean_log_prob_rollout = verl_F.masked_mean(rollout_log_prob, response_mask, axis=-1)  # (batch_size,)
+-        rollout_ppl = torch.exp(-mean_log_prob_rollout).mean()  # Batch mean of per-sequence PPL
+-        metrics["rollout_ppl"] = rollout_ppl.detach().item()
+-        metrics["rollout_log_ppl"] = (-mean_log_prob_rollout).mean().detach().item()
+-
+-        # 2d. Log PPL difference (sequence-level perplexity difference)
+-        # log_ppl_diff = mean_log_prob_rollout - mean_log_prob_training
+-        # Since ppl = exp(-log_prob), we have:
+-        #   log(ppl_ratio) = log(training_ppl/rollout_ppl) = log_ppl_diff
+-        # Positive value means training assigns lower probability (higher PPL) than rollout
+-        log_ppl_diff = mean_log_prob_rollout - mean_log_prob_training
+-        metrics["log_ppl_diff"] = log_ppl_diff.mean().detach().item()
+-        metrics["log_ppl_abs_diff"] = log_ppl_diff.abs().mean().detach().item()
+-        metrics["log_ppl_diff_max"] = log_ppl_diff.max().detach().item()
+-        metrics["log_ppl_diff_min"] = log_ppl_diff.min().detach().item()
+-
+-        # 2e. PPL ratio (how much higher is training PPL vs rollout PPL)
+-        # Compute per-sequence ratio first, then average
+-        # For numerical stability, compute in log space using log_ppl_diff
+-        # Note: log_ppl_diff = log(ppl_ratio), so ppl_ratio = exp(log_ppl_diff)
+-        # This is the inverse of geometric IS: ppl_ratio_i = 1 / geometric_is_i for each sequence
+-        ppl_ratio = torch.exp(log_ppl_diff).mean()  # mean(exp(log_ppl_diff)) = mean(ppl_ratio_i)
+-        metrics["ppl_ratio"] = ppl_ratio.detach().item()
+-
+-        # 2f. Chi-squared divergence: χ²(π_training || π_rollout) = E_μ[ρ²] - 1
+-        # where ρ = π_training / π_rollout and μ = π_rollout (rollout distribution)
+-        # This measures the variance of importance sampling weights
+-        # Token-level: E_token[ρ²] - 1 (averaged over all tokens)
+-        log_ratio_safe = torch.clamp(log_ratio, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+-        rho_token = torch.exp(log_ratio_safe)  # ρ = π_training / π_rollout (token-level)
+-        rho_squared_token = rho_token.square()
+-        chi2_token = verl_F.masked_mean(rho_squared_token, response_mask) - 1.0
+-        metrics["chi2_token"] = chi2_token.detach().item()
+-
+-        # Sequence-level: E_seq[(Π ρ_t)²] - 1 = E_seq[exp(2 * Σ log ρ_t)] - 1
+-        log_ratio_sum = verl_F.masked_sum(log_ratio, response_mask, axis=-1)  # Σ log ρ_t per sequence
+-        log_ratio_sum_safe = torch.clamp(log_ratio_sum, min=-SAFETY_BOUND, max=SAFETY_BOUND)
+-        rho_squared_seq = torch.exp(2.0 * log_ratio_sum_safe)  # (Π ρ_t)²
+-        chi2_seq = rho_squared_seq.mean() - 1.0
+-        metrics["chi2_seq"] = chi2_seq.detach().item()
++    if not response_mask.any():
++        raise ValueError("Expected at least one valid token in response_mask.")
++
++    metrics: dict[str, float] = {}
++    response_mask_bool = response_mask.bool()
++    old_log_prob_fp32 = old_log_prob.float()
++    old_finite_mask = response_mask_bool & torch.isfinite(old_log_prob_fp32)
++    if not old_finite_mask.any():
++        raise ValueError("No finite training-policy log probabilities under response_mask.")
++
++    old_safe = torch.where(old_finite_mask, old_log_prob_fp32, torch.zeros_like(old_log_prob_fp32))
++    old_counts = old_finite_mask.sum(dim=-1)
++    old_sequence_mask = old_counts > 0
++    mean_log_prob_training = old_safe.sum(dim=-1)[old_sequence_mask] / old_counts[old_sequence_mask]
++    training_log_ppl = -mean_log_prob_training
++    metrics["training_ppl"] = torch.exp(training_log_ppl.clamp(max=SAFETY_BOUND)).mean().item()
++    metrics["training_log_ppl"] = training_log_ppl.mean().item()
++
++    if rollout_log_prob is None:
++        return metrics
++
++    rollout_log_prob_fp32 = rollout_log_prob.float()
++    finite_pair_mask = old_finite_mask & torch.isfinite(rollout_log_prob_fp32)
++    valid_token_count = int(response_mask_bool.sum().item())
++    finite_token_count = int(finite_pair_mask.sum().item())
++    if finite_token_count == 0:
++        raise ValueError("No finite rollout/training log-probability pairs under response_mask.")
++
++    metrics["valid_token_count"] = float(valid_token_count)
++    metrics["finite_token_count"] = float(finite_token_count)
++    metrics["logprob_nonfinite_fraction"] = 1.0 - finite_token_count / valid_token_count
++
++    training_values = old_log_prob_fp32[finite_pair_mask]
++    rollout_values = rollout_log_prob_fp32[finite_pair_mask]
++    metrics["training_logprob_mean"] = training_values.mean().item()
++    metrics["training_logprob_std"] = _population_std(training_values).item()
++    metrics["rollout_logprob_mean"] = rollout_values.mean().item()
++    metrics["rollout_logprob_std"] = _population_std(rollout_values).item()
++
++    log_ratio_matrix = old_log_prob_fp32 - rollout_log_prob_fp32
++    log_ratio = log_ratio_matrix[finite_pair_mask]
++    _add_distribution_metrics(metrics, "logprob_delta", log_ratio)
++    abs_log_ratio = log_ratio.abs()
++    metrics["logprob_delta_abs_mean"] = abs_log_ratio.mean().item()
++    metrics["logprob_delta_abs_max"] = abs_log_ratio.max().item()
++    abs_quantile_names = ("p50", "p95", "p99")
++    abs_quantiles = torch.quantile(abs_log_ratio, abs_log_ratio.new_tensor([0.5, 0.95, 0.99]))
++    for name, value in zip(abs_quantile_names, abs_quantiles, strict=True):
++        metrics[f"logprob_delta_abs_{name}"] = value.item()
++
++    safe_log_ratio = log_ratio.clamp(min=-SAFETY_BOUND, max=SAFETY_BOUND)
++    importance_ratio = torch.exp(safe_log_ratio)
++    _add_distribution_metrics(metrics, "importance_ratio_token", importance_ratio)
++    metrics["importance_ratio_exp_clamp_fraction"] = (log_ratio.abs() > SAFETY_BOUND).float().mean().item()
++    for label, lower, upper in (
++        ("01", 0.99, 1.01),
++        ("05", 0.95, 1.05),
++        ("10", 0.9, 1.1),
++    ):
++        outside = (importance_ratio < lower) | (importance_ratio > upper)
++        metrics[f"importance_ratio_token_outside_{label}_fraction"] = outside.float().mean().item()
++
++    token_ess, token_ess_fraction = _effective_sample_size_from_log_weights(log_ratio)
++    metrics["importance_ratio_token_ess"] = token_ess
++    metrics["importance_ratio_token_ess_fraction"] = token_ess_fraction
++
++    finite_counts = finite_pair_mask.sum(dim=-1)
++    finite_sequence_mask = finite_counts > 0
++    finite_log_ratio_matrix = torch.where(finite_pair_mask, log_ratio_matrix, torch.zeros_like(log_ratio_matrix))
++    sequence_log_ratio_sum = finite_log_ratio_matrix.sum(dim=-1)[finite_sequence_mask]
++    sequence_log_ratio_mean = sequence_log_ratio_sum / finite_counts[finite_sequence_mask]
++    metrics["valid_sequence_count"] = float(finite_sequence_mask.sum().item())
++    sequence_quantiles = (("p01", 0.01), ("p50", 0.5), ("p95", 0.95), ("p99", 0.99))
++    _add_distribution_metrics(metrics, "logprob_delta_sequence_sum", sequence_log_ratio_sum, sequence_quantiles)
++    _add_distribution_metrics(metrics, "logprob_delta_sequence_mean", sequence_log_ratio_mean, sequence_quantiles)
++
++    sequence_ess, sequence_ess_fraction = _effective_sample_size_from_log_weights(sequence_log_ratio_sum)
++    metrics["importance_ratio_sequence_ess"] = sequence_ess
++    metrics["importance_ratio_sequence_ess_fraction"] = sequence_ess_fraction
++
++    # Preserve the established diagnostic names while keeping exponentials finite.
++    metrics["kl"] = (-log_ratio).mean().item()
++    metrics["k3_kl"] = (importance_ratio - safe_log_ratio - 1).mean().item()
++
++    rollout_safe = torch.where(finite_pair_mask, rollout_log_prob_fp32, torch.zeros_like(rollout_log_prob_fp32))
++    mean_log_prob_rollout = rollout_safe.sum(dim=-1)[finite_sequence_mask] / finite_counts[finite_sequence_mask]
++    training_safe_pair = torch.where(finite_pair_mask, old_log_prob_fp32, torch.zeros_like(old_log_prob_fp32))
++    mean_log_prob_training_pair = (
++        training_safe_pair.sum(dim=-1)[finite_sequence_mask] / finite_counts[finite_sequence_mask]
++    )
++
++    rollout_log_ppl = -mean_log_prob_rollout
++    metrics["rollout_ppl"] = torch.exp(rollout_log_ppl.clamp(max=SAFETY_BOUND)).mean().item()
++    metrics["rollout_log_ppl"] = rollout_log_ppl.mean().item()
++
++    log_ppl_diff = mean_log_prob_rollout - mean_log_prob_training_pair
++    metrics["log_ppl_diff"] = log_ppl_diff.mean().item()
++    metrics["log_ppl_abs_diff"] = log_ppl_diff.abs().mean().item()
++    metrics["log_ppl_diff_max"] = log_ppl_diff.max().item()
++    metrics["log_ppl_diff_min"] = log_ppl_diff.min().item()
++    metrics["ppl_ratio"] = torch.exp(log_ppl_diff.clamp(min=-SAFETY_BOUND, max=SAFETY_BOUND)).mean().item()
++
++    metrics["chi2_token"] = importance_ratio.square().mean().sub(1.0).item()
++    sequence_log_ratio_safe = sequence_log_ratio_sum.clamp(min=-SAFETY_BOUND, max=SAFETY_BOUND)
++    metrics["chi2_seq"] = torch.exp(2.0 * sequence_log_ratio_safe).mean().sub(1.0).item()
+ 
+     return metrics
+ 
+diff --git a/verl/utils/tensordict_utils.py b/verl/utils/tensordict_utils.py
+index 99b3524..ab4780e 100644
+--- a/verl/utils/tensordict_utils.py
++++ b/verl/utils/tensordict_utils.py
+@@ -1,4 +1,5 @@
+ # Copyright 2025 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -276,6 +277,23 @@ def concat_tensordict(data: list[TensorDict]) -> TensorDict:
+     return output
+ 
+ 
++def jagged_nested_tensor(tensors: list[torch.Tensor]) -> torch.Tensor:
++    """Stack per-sample tensors into a jagged NestedTensor that is ragged along their last dim.
++
++    For per-sample tensors with two or more dims (e.g. mRoPE position_ids of shape (4, seq_len)),
++    ``as_nested_tensor`` can pick the wrong ragged dim, so the NestedTensor is built explicitly.
++    """
++    if tensors and tensors[0].dim() >= 2:
++        values = torch.cat(tensors, dim=-1)
++        lengths = torch.tensor([t.shape[-1] for t in tensors])
++        offsets = torch.zeros(len(tensors) + 1, dtype=torch.long)
++        torch.cumsum(lengths, dim=0, out=offsets[1:])
++        nested = torch.nested.nested_tensor_from_jagged(values, offsets=offsets)
++        nested._ragged_idx = tensors[0].dim()
++        return nested
++    return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
++
++
+ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
+     """Split a TensorDict into equal-sized chunks with special nested tensor handling.
+ 
+@@ -337,13 +355,11 @@ def chunk_tensordict(td: TensorDict, chunks: int) -> list[TensorDict]:
+             for i, chunk_td in enumerate(tds):
+                 chunk_lengths = lengths[i * chunk_size : (i + 1) * chunk_size]
+                 chunk_tensors = [padded_chunks[i][j, :seq_len] for j, seq_len in enumerate(chunk_lengths)]
+-                chunk_td[key] = torch.nested.as_nested_tensor(chunk_tensors, layout=torch.jagged)
++                chunk_td[key] = jagged_nested_tensor(chunk_tensors)
+             continue
+ 
+         for i, chunk_td in enumerate(tds):
+-            chunk_td[key] = torch.nested.as_nested_tensor(
+-                tensors[i * chunk_size : (i + 1) * chunk_size], layout=torch.jagged
+-            )
++            chunk_td[key] = jagged_nested_tensor(list(tensors[i * chunk_size : (i + 1) * chunk_size]))
+ 
+     return tds
+ 
+@@ -467,9 +483,7 @@ def index_select_tensor_dict(batch: TensorDict, indices: torch.Tensor | list[int
+                 data_dict[key] = tensor[indices]
+             elif isinstance(tensor, torch.Tensor) and tensor.is_nested:
+                 tensor_lst = tensor.unbind()  # for performance
+-                data_dict[key] = torch.nested.as_nested_tensor(
+-                    [tensor_lst[idx] for idx in indices], layout=torch.jagged
+-                )
++                data_dict[key] = jagged_nested_tensor([tensor_lst[idx] for idx in indices])
+             else:
+                 # This handles NonTensorStack (indexable by batch dim) and NonTensorData (scalar metadata).
+                 if tensor.shape:
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 74ecb71..bc14535 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -1,4 +1,5 @@
+ # Copyright 2024 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -380,6 +381,8 @@ class TrainingWorker(Worker, DistProfilerExtension):
+ 
+     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
+     def infer_batch(self, data: TensorDict) -> TensorDict:
++        # Proact-VL2: restore the ragged dim of 3D position_ids lost in Ray serialization, as train_mini_batch does.
++        maybe_fix_3d_position_ids(data)
+         # add mfu calculator
+         global_token_num = tu.get(data, key="global_token_num")
+         compute_loss = tu.get(data, key="compute_loss", default=True)
+diff --git a/verl/workers/rollout/sglang_rollout/async_sglang_server.py b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+index cf2a7d5..2c9531e 100644
+--- a/verl/workers/rollout/sglang_rollout/async_sglang_server.py
++++ b/verl/workers/rollout/sglang_rollout/async_sglang_server.py
+@@ -1,5 +1,6 @@
+ # Copyright 2023-2024 SGLang Team
+ # Copyright 2025 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -48,7 +49,7 @@ from verl.workers.config import HFModelConfig, RolloutConfig
+ from verl.workers.rollout.replica import RolloutMode, RolloutReplica, TokenOutput
+ from verl.workers.rollout.sglang_rollout.sglang_rollout import _set_envs_and_config
+ from verl.workers.rollout.sglang_rollout.utils import SGLANG_LORA_NAME
+-from verl.workers.rollout.utils import get_max_position_embeddings, run_uvicorn
++from verl.workers.rollout.utils import get_max_position_embeddings, qwen2_5_vl_dedup_image_tokens, run_uvicorn
+ 
+ logger = logging.getLogger(__file__)
+ logger.setLevel(logging.INFO)
+@@ -83,7 +84,18 @@ class SGLangHttpServer:
+         cuda_visible_devices: str,
+         base_gpu_id: int,
+     ):
+-        print(f"SGLang http server: {rollout_mode=}, {replica_rank=}, {node_rank=}, {nnodes=}, {cuda_visible_devices=}")
++        # Proact-VL2: changing the visible devices after CUDA is initialized has no effect, so fail fast.
++        inherited_visible_devices = os.environ.get(visible_devices_keyword)
++        cuda_initialized = torch.cuda.is_initialized()
++        print(
++            f"SGLang http server: {rollout_mode=}, {replica_rank=}, {node_rank=}, {nnodes=}, "
++            f"{cuda_visible_devices=}, {inherited_visible_devices=}, {cuda_initialized=}"
++        )
++        if cuda_initialized and inherited_visible_devices != cuda_visible_devices:
++            raise RuntimeError(
++                f"CUDA was initialized before {visible_devices_keyword} was restricted: "
++                f"inherited={inherited_visible_devices!r}, expected={cuda_visible_devices!r}"
++            )
+         os.environ[visible_devices_keyword] = cuda_visible_devices
+ 
+         self.config: RolloutConfig = omega_conf_to_dataclass(config)
+@@ -407,14 +419,32 @@ class SGLangHttpServer:
+         sampling_params["max_new_tokens"] = max_new_tokens
+         return_logprob = sampling_params.pop("logprobs", False)
+ 
++        # Proact-VL2: collapse each expanded <|image_pad|>/<|video_pad|> run to one placeholder (as
++        # vllm_async_server.py does); SGLang re-expands it from image_data/video_data. This must run after
++        # the max_new_tokens computation above, which needs the expanded prompt length.
++        prompt_ids = qwen2_5_vl_dedup_image_tokens(prompt_ids, self.model_config.processor)
++
++        # Proact-VL2: send the pre-decoded (frames, metadata) videos in the marker dict read by the patched
++        # SGLang Qwen-VL processor (rl/recipe/proactive/changes/sglang_video_frames.py).
++        video_items = None
++        if video_data:
++            video_items = []
++            for item in video_data:
++                if isinstance(item, (tuple, list)) and len(item) == 2:
++                    frames, meta = item
++                else:
++                    frames, meta = item, {}
++                if hasattr(frames, "detach"):
++                    frames = frames.detach().cpu()
++                video_items.append({"__proactvl_video_frames__": frames, "video_metadata": dict(meta) if meta else {}})
++
+         request = {
+             "rid": request_id,
+             "input_ids": prompt_ids,
+             "sampling_params": sampling_params,
+             "return_logprob": return_logprob,
+             "image_data": image_data,
+-            # TODO: support video input for sglang
+-            # video_data=video_data,
++            "video_data": video_items,
+         }
+ 
+         if self.config.enable_rollout_routing_replay:
+@@ -577,7 +607,13 @@ class SGLangReplica(RolloutReplica):
+                     node_id=node_id,
+                     soft=False,
+                 ),
+-                runtime_env={"env_vars": {f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}": "1"}},
++                # Proact-VL2: also restrict the visible devices from actor start, before any CUDA initialization.
++                runtime_env={
++                    "env_vars": {
++                        f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}": "1",
++                        visible_devices_keyword: node_cuda_visible_devices,
++                    }
++                },
+                 name=name,
+                 max_concurrency=self.max_concurrency,
+             ).remote(
+diff --git a/verl/workers/utils/padding.py b/verl/workers/utils/padding.py
+index 73ad94f..4b4fd0f 100644
+--- a/verl/workers/utils/padding.py
++++ b/verl/workers/utils/padding.py
+@@ -1,4 +1,5 @@
+ # Copyright 2025 Bytedance Ltd. and/or its affiliates
++# Modified by the Proact-VL2 authors, 2026. See rl/changes/verl_patch.diff.
+ #
+ # Licensed under the Apache License, Version 2.0 (the "License");
+ # you may not use this file except in compliance with the License.
+@@ -64,7 +65,7 @@ def left_right_2_no_padding(data: TensorDict) -> TensorDict:
+         else:  # (4, seq_len)
+             valid_ids = curr_pos_ids[:, curr_mask]
+         position_ids_list.append(valid_ids)
+-    position_ids_nested = torch.nested.as_nested_tensor(position_ids_list, layout=torch.jagged)
++    position_ids_nested = tu.jagged_nested_tensor(position_ids_list)
+ 
+     data["input_ids"] = input_ids_nested
+     data["position_ids"] = position_ids_nested

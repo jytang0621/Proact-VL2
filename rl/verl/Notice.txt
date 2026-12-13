@@ -1,0 +1,4 @@
+Copyright 2023-2024 Bytedance Ltd. and/or its affiliates
+
+This copy has been modified by the Proact-VL2 authors (2026). Modified files
+carry a notice in their header; all changes are listed in rl/changes/verl_patch.diff.

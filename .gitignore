@@ -1,0 +1,64 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.ipynb_checkpoints
+**/.ipynb_checkpoints/
+
+# ===== Test / lint caches =====
+.pytest_cache/
+pytest-cache-files-*/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ===== Editor / tooling =====
+.vscode/
+.idea/
+.claude/
+
+# ===== Secrets / env =====
+.env
+.env.local
+*.local.sh
+
+# ===== Training / experiment outputs =====
+wandb/
+**/wandb/
+swanlog/
+**/swanlog/
+tensorboard_log/
+**/tensorboard_log/
+trainer_output/
+**/trainer_output/
+outputs/
+**/outputs/
+results/
+**/results/
+checkpoints/
+**/checkpoints/
+nohup/
+nohup.out
+**/nohup.out
+*.log
+# RL run directories (train_grpo.sh: $PWD/runs) and prompt dumps
+# (PROACTVL_DUMP_ALL_PROMPTS: $OUTPUT_DIR/prompt_dumps or ./prompt_dumps)
+runs/
+prompt_dumps/
+
+# ===== Large data / models =====
+/datasets/
+
+# ===== misc =====
+tmp/
+**/tmp/
+.DS_Store
+
+# Filesystem temporary copies of open files
+.fuse_hidden*

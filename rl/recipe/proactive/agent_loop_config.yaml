@@ -1,0 +1,9 @@
+# AgentLoop registry for Proact-VL2 RL.
+#
+# verl's AgentLoopWorker loads this file (via
+# actor_rollout_ref.rollout.agent.agent_loop_config_path), registers each entry
+# under its `name`, and builds the loop with hydra.utils.instantiate. train_grpo.sh
+# selects the loop with actor_rollout_ref.rollout.agent.default_agent_loop.
+
+- name: proactvl_streaming
+  _target_: rl.verl_ext.proactvl_agent_loop.ProactvlStreamingAgentLoop
